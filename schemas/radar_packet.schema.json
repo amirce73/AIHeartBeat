@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RadarVitalPacket",
+  "description": "Standard JSON payload schema for Electrical Engineer to AI Pipeline integration.",
+  "type": "object",
+  "required": ["metadata", "i_raw", "q_raw"],
+  "properties": {
+    "metadata": {
+      "type": "object",
+      "required": ["fs_hz", "carrier_freq_hz"],
+      "properties": {
+        "radar_type": {
+          "type": "string",
+          "enum": ["CW_IQ", "FMCW_SLOW_TIME"]
+        },
+        "fs_hz": {
+          "type": "number",
+          "minimum": 10,
+          "maximum": 1000,
+          "description": "Slow-time sampling rate in Hz (recommended 50 Hz)."
+        },
+        "carrier_freq_hz": {
+          "type": "number",
+          "minimum": 1000000000,
+          "description": "Radar RF carrier frequency in Hz (e.g. 24e9, 60e9, 77e9)."
+        },
+        "target_distance_m": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10.0
+        }
+      }
+    },
+    "i_raw": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 60
+    },
+    "q_raw": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 60
+    },
+    "hr_gt_bpm": {
+      "type": ["number", "null"]
+    },
+    "rr_gt_rpm": {
+      "type": ["number", "null"]
+    }
+  }
+}
+
