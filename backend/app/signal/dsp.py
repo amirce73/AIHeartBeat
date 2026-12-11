@@ -1,12 +1,3 @@
-"""Radar RF/DSP Signal Processing Pipeline.
-
-Implements:
-1. Taubin algebraic circle fitting for I/Q DC offset & clutter removal.
-2. Differentiate and Cross-Multiply (DACM) phase demodulation.
-3. Zero-phase Butterworth separation for respiration and cardiac micro-displacement.
-4. Classical FFT spectral analysis & SQI diagnostics as an interpretable DSP baseline.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -15,11 +6,28 @@ from scipy import signal as sp_signal
 from app.config import SPEED_OF_LIGHT_MPS, RESP_BAND_HZ, HEART_BAND_HZ
 
 
-def fit_circle_taubin(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
-    """Algebraic Taubin circle fit on I/Q constellation points.
+def orthogonalize_iq(i_sig: np.ndarray, q_sig: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Correct I/Q gain and phase imbalance using Gram-Schmidt orthogonalization."""
+    i_ac = i_sig - np.mean(i_sig)
+    q_ac = q_sig - np.mean(q_sig)
+    std_i = float(np.std(i_ac))
+    std_q = float(np.std(q_ac))
+    if std_i < 1e-8 or std_q < 1e-8:
+        return i_sig, q_sig
 
-    Returns (center_x, center_y, radius). Falls back to mean centering if arc is degenerate.
-    """
+    ratio = std_q / std_i
+    if 0.65 <= ratio <= 1.55:
+        i_norm = i_ac / std_i
+        q_norm = q_ac / std_q
+        rho = float(np.clip(np.mean(i_norm * q_norm), -0.35, 0.35))
+        denom = np.sqrt(max(1.0 - rho**2, 1e-6))
+        q_orth = ((q_norm - rho * i_norm) / denom) * std_i
+        return i_ac + np.mean(i_sig), q_orth + np.mean(q_sig)
+    return i_sig, q_sig
+
+
+def fit_circle_taubin(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """Algebraic Taubin circle fit on I/Q constellation points with short-arc protection."""
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     if x.size < 6 or np.std(x) < 1e-7 or np.std(y) < 1e-7:
@@ -29,12 +37,12 @@ def fit_circle_taubin(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float
     y_mean = float(np.mean(y))
     u = x - x_mean
     v = y - y_mean
+    spread = float(max(np.ptp(x), np.ptp(y), 1e-4))
 
     z = u**2 + v**2
     z_mean = float(np.mean(z))
     z0 = (z - z_mean) / (2.0 * np.sqrt(max(z_mean, 1e-12)))
 
-    # Design matrix for singular value decomposition
     design = np.column_stack([z0, u, v, np.ones_like(u)])
     try:
         _, _, vt = np.linalg.svd(design, full_matrices=False)
@@ -54,13 +62,14 @@ def fit_circle_taubin(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float
         radius = float(np.sqrt(r_sq))
         cx = x_mean + float(uc)
         cy = y_mean + float(vc)
-        # Guard against wildly extrapolated circle centers on tiny phase arcs
-        spread = float(max(np.ptp(x), np.ptp(y), 1e-4))
-        if radius > 12.0 * spread:
-            return x_mean, y_mean, float(max(np.mean(np.hypot(u, v)), 1e-4))
+
+        if radius > 3.2 * spread:
+            fallback_r = float(max(0.5 * spread, np.mean(np.hypot(u, v)), 1e-4))
+            return x_mean, y_mean, fallback_r
         return cx, cy, radius
     except Exception:
-        return x_mean, y_mean, float(max(np.mean(np.hypot(u, v)), 1e-4))
+        fallback_r = float(max(0.5 * spread, np.mean(np.hypot(u, v)), 1e-4))
+        return x_mean, y_mean, fallback_r
 
 
 def extract_phase_dacm(i_centered: np.ndarray, q_centered: np.ndarray) -> np.ndarray:
@@ -74,7 +83,6 @@ def extract_phase_dacm(i_centered: np.ndarray, q_centered: np.ndarray) -> np.nda
     dq = np.diff(q_c, prepend=q_c[0])
     denom = i_c**2 + q_c**2 + 1e-8
     dphi = (i_c * dq - q_c * di) / denom
-    # Clip extreme outlier spikes from momentary near-zero I/Q crossings
     dphi = np.clip(dphi, -np.pi, np.pi)
     phi = np.cumsum(dphi)
     return sp_signal.detrend(phi, type="linear")
@@ -123,6 +131,21 @@ def estimate_band_peak(freqs: np.ndarray, mag: np.ndarray, f_min: float, f_max: 
     return float(sub_f[idx]), prominence_ratio
 
 
+def suppress_respiratory_harmonics(
+    freqs: np.ndarray, mag_h: np.ndarray, f_resp_hz: float, f_min: float, f_max: float
+) -> tuple[float, float]:
+    """Attenuate respiratory harmonics (2nd to 6th) before picking cardiac peak."""
+    mag_clean = mag_h.copy()
+    if f_resp_hz > 0.08:
+        for harmonic in (2, 3, 4, 5, 6):
+            f_harm = harmonic * f_resp_hz
+            if f_min <= f_harm <= f_max:
+                notch_mask = np.abs(freqs - f_harm) <= 0.055
+                weight = 0.18 if harmonic <= 3 else 0.35
+                mag_clean[notch_mask] *= weight
+    return estimate_band_peak(freqs, mag_clean, f_min, f_max)
+
+
 def process_radar_iq(
     i_raw: np.ndarray,
     q_raw: np.ndarray,
@@ -133,10 +156,11 @@ def process_radar_iq(
     i_raw = np.asarray(i_raw, dtype=np.float64)
     q_raw = np.asarray(q_raw, dtype=np.float64)
 
-    # 1. DC Offset & Clutter calibration via Taubin Circle Fitting
-    cx, cy, radius = fit_circle_taubin(i_raw, q_raw)
-    i_cal = (i_raw - cx) / max(radius, 1e-6)
-    q_cal = (q_raw - cy) / max(radius, 1e-6)
+    # 1. Orthogonalize I/Q channels & calibrate DC Clutter via protected Taubin Circle Fitting
+    i_orth, q_orth = orthogonalize_iq(i_raw, q_raw)
+    cx, cy, radius = fit_circle_taubin(i_orth, q_orth)
+    i_cal = (i_orth - cx) / max(radius, 1e-6)
+    q_cal = (q_orth - cy) / max(radius, 1e-6)
 
     # 2. DACM Phase Extraction -> Chest Displacement (mm)
     phase_rad = extract_phase_dacm(i_cal, q_cal)
@@ -146,27 +170,27 @@ def process_radar_iq(
 
     # 3. Dual-band Zero-Phase Separation
     resp_wave = bandpass_zero_phase(disp_mm, RESP_BAND_HZ[0], RESP_BAND_HZ[1], fs_hz, order=4)
-    heart_wave = bandpass_zero_phase(disp_mm, HEART_BAND_HZ[0], HEART_BAND_HZ[1], fs_hz, order=4)
+    heart_low = max(HEART_BAND_HZ[0], 0.88)
+    heart_wave = bandpass_zero_phase(disp_mm, heart_low, HEART_BAND_HZ[1], fs_hz, order=4)
 
-    # Instantaneous phase velocity proxy (helps AI separate sharp cardiac impulses from smooth resp)
     iq_velocity = np.gradient(disp_mm) * fs_hz
 
-    # 4. Classical FFT Baselines & Signal Quality Diagnostics
+    # 4. Spectral Baselines with Harmonic Comb Suppression
     freqs_r, mag_r = compute_fft_spectrum(resp_wave, fs_hz, f_max_hz=3.5)
     freqs_h, mag_h = compute_fft_spectrum(heart_wave, fs_hz, f_max_hz=3.5)
     freqs_all, mag_all = compute_fft_spectrum(disp_mm, fs_hz, f_max_hz=3.5)
 
     f_resp_fft, resp_prom = estimate_band_peak(freqs_r, mag_r, RESP_BAND_HZ[0], RESP_BAND_HZ[1])
-    f_heart_fft, heart_prom = estimate_band_peak(freqs_h, mag_h, HEART_BAND_HZ[0], HEART_BAND_HZ[1])
+    f_heart_fft, heart_prom = suppress_respiratory_harmonics(
+        freqs_h, mag_h, f_resp_fft, heart_low, HEART_BAND_HZ[1]
+    )
 
-    # Motion burst / clipping diagnostics
     vel_rms = float(np.sqrt(np.mean(iq_velocity**2)))
     vel_peak = float(np.max(np.abs(iq_velocity)))
     crest_factor = vel_peak / (vel_rms + 1e-6)
     resp_rms_mm = float(np.sqrt(np.mean(resp_wave**2)))
     heart_rms_mm = float(np.sqrt(np.mean(heart_wave**2)))
 
-    # Heuristic DSP Signal Quality Index (0 - 100)
     sqi_resp = min(resp_prom / 6.0, 1.0) * 45.0
     sqi_heart = min(heart_prom / 5.0, 1.0) * 45.0
     motion_penalty = max(0.0, (crest_factor - 4.2) * 8.0)
@@ -199,4 +223,3 @@ def process_radar_iq(
             "dsp_sqi": dsp_sqi,
         },
     }
-
