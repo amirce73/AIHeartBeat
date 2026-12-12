@@ -1,0 +1,5 @@
+
+__pycache__/
+*.pyc
+ee_simulated_data/
+ee_radar_24ghz_dataset_200.zip
